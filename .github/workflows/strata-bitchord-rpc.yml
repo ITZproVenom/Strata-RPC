@@ -47,9 +47,10 @@ jobs:
               let enabled:Bool
               let mode:String
               let showIcons:Bool
+              let keepBackgroundPresence:Bool
               static func read()->HostConfiguration {
                   let credential = Vault.get("credential")
-                  return HostConfiguration(credential:credential,username:Vault.get("username") ?? "",enabled:credential != nil && Vault.get("enabled") == "1",mode:Vault.get("mode") ?? "auto",showIcons:Vault.get("icons") == "1")
+                  return HostConfiguration(credential:credential,username:Vault.get("username") ?? "",enabled:credential != nil && Vault.get("enabled") == "1",mode:Vault.get("mode") ?? "auto",showIcons:Vault.get("icons") == "1",keepBackgroundPresence:Vault.get("keepBackgroundPresence") != "0")
               }
           }
           private var initialHostConfiguration:HostConfiguration?
@@ -168,6 +169,8 @@ jobs:
               private var credential:String?
               private var guest:Guest?
               private var guestStart:Date?
+              private var lastPublishedPresence:DiscordPresence?
+              private var resumeTask:Task<Void,Never>?
               private var sendTask:Task<Void,Never>?
               private var validationTask:Task<Void,Never>?
               private var generation=0
@@ -186,6 +189,7 @@ jobs:
               @Published var mode="auto"
               @Published var legacyAvailable=false
               @Published var showIcons = false
+              @Published var keepBackgroundPresence = true
               func start(){
                   guard timer==nil else{return}
                   hostConfiguration = initialHostConfiguration
@@ -219,16 +223,40 @@ jobs:
                   enabled=connected && config.enabled
                   mode=config.mode
                   showIcons=config.showIcons
+                  keepBackgroundPresence=config.keepBackgroundPresence
               }
               @objc private func active(){
-                  foreground=isForeground()
                   refreshConfiguration()
                   retryAfter = .distantPast
                   tick()
               }
               @objc private func inactive(){
-                  foreground=isForeground()
-                  if !foreground { clearGuest(close:true) }
+                  if !isForeground() { enterBackground() }
+              }
+              private func enterBackground(){
+                  foreground=false
+                  if !keepBackgroundPresence || !enabled || authRejected {
+                      clearGuest(close:true)
+                  } else if socket != nil {
+                      state="Retaining last activity in background"
+                  }
+              }
+              func setKeepBackgroundPresence(_ value:Bool){
+                  guard Vault.put(value ? "1":"0","keepBackgroundPresence") else{return}
+                  keepBackgroundPresence=value
+                  hostConfiguration=HostConfiguration.read()
+                  if !value && !isForeground() { clearGuest(close:true) }
+              }
+              private func replayOnReturn(){
+                  guard let s=socket,let presence=lastPublishedPresence else{return}
+                  resumeTask?.cancel()
+                  let prior=sendTask
+                  resumeTask=Task{
+                      await prior?.value
+                      guard !Task.isCancelled,foreground,enabled,socket===s else{return}
+                      await s.retryNow()
+                      await s.sendActivity(lastPublishedPresence ?? presence)
+                  }
               }
               private func window()->UIWindow?{
                   UIApplication.shared.connectedScenes.compactMap{$0 as? UIWindowScene}.flatMap(\.windows).first{$0.isKeyWindow}
@@ -313,7 +341,8 @@ jobs:
                   clearGuest(close:true);state="Disconnected"
               }
               private func clearGuest(close:Bool){
-                  guest=nil;guestStart=nil
+                  guest=nil;guestStart=nil;lastPublishedPresence=nil
+                  resumeTask?.cancel();resumeTask=nil
                   let previous=sendTask;previous?.cancel();sendTask=nil
                   statusTask?.cancel();statusTask=nil
                   if let s=socket{
@@ -325,13 +354,17 @@ jobs:
               private func tick(){
                   // Reconcile lifecycle even if a guest replaces UIKit's notification handlers.
                   let visible = isForeground()
-                  if visible && !foreground {
+                  let returning = visible && !foreground
+                  if !visible {
+                      if foreground { enterBackground() }
+                      // Do not clear or publish a new activity just because iOS backgrounds the app.
+                      // The existing gateway survives only while iOS permits execution.
+                      return
+                  }
+                  if returning {
                       foreground=true
                       refreshConfiguration()
                       retryAfter = .distantPast
-                  } else if !visible && foreground {
-                      foreground=false
-                      clearGuest(close:true)
                   }
                   let detected = Guest.current() ?? Guest.launcher()
                   currentApp = detected?.name ?? "Waiting for guest runtime"
@@ -347,6 +380,7 @@ jobs:
                       return
                   }
                   if guest==detected,let s=socket{
+                      if returning { replayOnReturn() }
                       guard statusTask == nil else {return}
                       statusTask=Task{
                           defer { if socket===s {statusTask=nil} }
@@ -359,6 +393,8 @@ jobs:
                       return
                   }
                   guard Date() >= retryAfter else {return}
+                  resumeTask?.cancel();resumeTask=nil
+                  lastPublishedPresence=nil
                   let previous=sendTask; previous?.cancel()
                   statusTask?.cancel();statusTask=nil
                   let priorClose=closeTask
@@ -379,7 +415,9 @@ jobs:
                       guard !Task.isCancelled,socket===s else{return}
                       await s.connect()
                       // Publish the name immediately; icon lookup must not block presence.
-                      await s.sendActivity(DiscordPresence(activities:[activity],afk:false,since:Int64(start.timeIntervalSince1970*1000),status:"online"))
+                      let initial = DiscordPresence(activities:[activity],afk:false,since:Int64(start.timeIntervalSince1970*1000),status:"online")
+                      lastPublishedPresence=initial
+                      await s.sendActivity(initial)
                       if lookupIcons, !Task.isCancelled, socket === s, let url = await storeIcons.url(for:detected.id), !Task.isCancelled, socket === s {
                           let asset = await DiscordRpcImage.external(url).resolve(cache:artworkCache) { image in
                               await fetchDiscordExternalAsset(session:BitChordHTTP.session,applicationId:DiscordPresenceClient.applicationId,token:credential,imageUrl:image)
@@ -387,7 +425,9 @@ jobs:
                           if let asset, !Task.isCancelled, socket === s {
                               activity.assets = DiscordAssets(largeImage:asset,largeText:detected.name)
                               activity.applicationId = DiscordPresenceClient.applicationId
-                              await s.sendActivity(DiscordPresence(activities:[activity],afk:false,since:Int64(start.timeIntervalSince1970*1000),status:"online"))
+                              let illustrated = DiscordPresence(activities:[activity],afk:false,since:Int64(start.timeIntervalSince1970*1000),status:"online")
+                              lastPublishedPresence=illustrated
+                              await s.sendActivity(illustrated)
                           }
                       }
                       guard !Task.isCancelled,socket===s else{return}
@@ -421,12 +461,14 @@ jobs:
                               Picker("App classification",selection:Binding(get:{host.mode},set:{host.setMode($0)})){
                                   Text("Automatic (bundle category)").tag("auto");Text("Always show playing").tag("game");Text("Always show using").tag("app")
                               }
+                              Toggle("Keep activity when minimized",isOn:Binding(get:{host.keepBackgroundPresence},set:{host.setKeepBackgroundPresence($0)}))
+                              Text("Retains your last activity while iOS permits the gateway to stay connected. Long background periods or force-quitting may end presence. It reconnects when you return.")
                               Toggle("Show public App Store icons",isOn:Binding(get:{host.showIcons},set:{host.setIcons($0)}))
                               Text("When enabled, Apple receives the guest bundle ID to look up its public icon. Private or modified local icons are not uploaded.")
                               Text("Strata is shown while browsing the launcher. Opening a guest switches presence to its app or game. Discord displays a Playing activity for both; the details distinguish them.")
                           }
                           Section("Privacy"){
-                              Text("Unofficial BitChord gateway. Discord may restrict accounts using it. Guest apps run in Strata's process and are not isolated from its Keychain. Enable only for trusted guests. Foreground Strata launcher and guest activity is shared; no other iOS apps are monitored.").font(.footnote)
+                              Text("Unofficial BitChord gateway. Discord may restrict accounts using it. Guest apps run in Strata's process and are not isolated from its Keychain. Enable only for trusted guests. Strata launcher and guest activity is shared; with background retention enabled, the last activity may remain visible while using another app. No other iOS apps are monitored.").font(.footnote)
                           }
                       }
                       .navigationTitle("Discord RPC")
