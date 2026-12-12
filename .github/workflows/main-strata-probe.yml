@@ -20,42 +20,51 @@ jobs:
           #import <Foundation/Foundation.h>
           #import <UIKit/UIKit.h>
           static BOOL shown = NO;
-          static id observer = nil;
-          static BOOL IsOriginalLauncher(void) {
+          static UIWindow *probeWindow = nil;
+          static BOOL IsLauncher(void) {
               NSBundle *bundle = NSBundle.mainBundle;
-              return [bundle.bundleIdentifier.lowercaseString isEqualToString:@"com.kdt.livecontainer"] &&
-                  [bundle.bundlePath.pathExtension isEqualToString:@"app"];
+              // The signing service may change the bundle identifier.
+              return [bundle.bundlePath.lastPathComponent isEqualToString:@"LiveContainer.app"] &&
+                  [[bundle objectForInfoDictionaryKey:@"CFBundleExecutable"] isEqualToString:@"LiveContainer"];
           }
           static void TryShow(void) {
-              if (shown || !IsOriginalLauncher()) return;
+              if (shown || !IsLauncher()) return;
               UIApplication *app = UIApplication.sharedApplication;
-              if (app.applicationState != UIApplicationStateActive) return;
-              UIWindow *window = nil;
               for (UIScene *scene in app.connectedScenes) {
-                  if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
+                  if (![scene isKindOfClass:UIWindowScene.class] ||
+                      scene.activationState != UISceneActivationStateForegroundActive) continue;
+                  UIWindow *previous = nil;
                   for (UIWindow *candidate in ((UIWindowScene *)scene).windows) {
-                      if (candidate.isKeyWindow) { window = candidate; break; }
+                      if (candidate.isKeyWindow) { previous = candidate; break; }
                   }
-                  if (window) break;
+                  shown = YES;
+                  probeWindow = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+                  probeWindow.windowLevel = UIWindowLevelAlert + 1;
+                  probeWindow.rootViewController = [UIViewController new];
+                  probeWindow.rootViewController.view.backgroundColor = UIColor.clearColor;
+                  [probeWindow makeKeyAndVisible];
+                  UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Strata patch test v2" message:@"The launcher loaded the compatibility tweak. No RPC or guest data was accessed." preferredStyle:UIAlertControllerStyleAlert];
+                  [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                      probeWindow.hidden = YES;
+                      probeWindow = nil;
+                      [previous makeKeyWindow];
+                  }]];
+                  [probeWindow.rootViewController presentViewController:alert animated:YES completion:nil];
+                  return;
               }
-              UIViewController *top = window.rootViewController;
-              if (!top || !top.viewIfLoaded.window) return;
-              while (top.presentedViewController) top = top.presentedViewController;
-              if ([top isKindOfClass:UIAlertController.class]) return;
-              shown = YES;
-              if (observer) { [NSNotificationCenter.defaultCenter removeObserver:observer]; observer = nil; }
-              UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Strata patch test" message:@"The original Strata successfully loaded the shared compatibility tweak. No settings, credentials, or guest files were changed." preferredStyle:UIAlertControllerStyleAlert];
-              [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-              [top presentViewController:alert animated:YES completion:nil];
           }
           __attribute__((constructor))
           static void StartProbe(void) {
+              // A marker is useful even when the launcher UI is not ready.
+              if (!IsLauncher()) return;
+              @autoreleasepool {
+                  NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+                  NSURL *marker = [docs URLByAppendingPathComponent:@"StrataProbe-v2-loaded.txt"];
+                  [@"Compatibility tweak loaded. Safe to delete this test marker.\n" writeToURL:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                  NSLog(@"StrataProbe v2 loaded");
+              }
               dispatch_async(dispatch_get_main_queue(), ^{
-                  if (!IsOriginalLauncher()) return;
-                  observer = [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
-                      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ TryShow(); });
-                  }];
-                  for (int i = 1; i <= 8; i++) {
+                  for (int i = 1; i <= 20; i++) {
                       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i*NSEC_PER_SEC), dispatch_get_main_queue(), ^{ TryShow(); });
                   }
               });
