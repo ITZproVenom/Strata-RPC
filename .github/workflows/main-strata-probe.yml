@@ -63,7 +63,7 @@ jobs:
           EOF
           xcrun --sdk iphoneos clang -target arm64-apple-ios17.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -fobjc-arc -dynamiclib output/StrataProbe.m -framework Foundation -framework UIKit -install_name @rpath/StrataProbe.dylib -o output/StrataProbe.dylib
           file output/StrataProbe.dylib
-          xcrun lipo -verify_arch arm64 output/StrataProbe.dylib
+          xcrun lipo output/StrataProbe.dylib -verify_arch arm64
           otool -L output/StrataProbe.dylib
           shasum -a 256 output/StrataProbe.dylib > output/SHA256.txt
           printf '%s\n' 'Opt-in compatibility test only. Import via the existing Tweaks UI; enable self-tweaks in original Strata and restart. Use the normal supported signing method. Remove the probe and restart to roll back. No RPC or credential access.' > output/README.txt
