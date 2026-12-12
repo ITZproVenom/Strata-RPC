@@ -171,6 +171,8 @@ jobs:
               private var guestStart:Date?
               private var lastPublishedPresence:DiscordPresence?
               private var resumeTask:Task<Void,Never>?
+              private var backgroundLease:UIBackgroundTaskIdentifier = .invalid
+              private var lifecycleRevision=0
               private var sendTask:Task<Void,Never>?
               private var validationTask:Task<Void,Never>?
               private var generation=0
@@ -233,12 +235,46 @@ jobs:
               @objc private func inactive(){
                   if !isForeground() { enterBackground() }
               }
+              private func endBackgroundLease(){
+                  guard backgroundLease != .invalid else{return}
+                  let lease=backgroundLease
+                  backgroundLease = .invalid
+                  UIApplication.shared.endBackgroundTask(lease)
+              }
               private func enterBackground(){
+                  guard foreground else{return}
                   foreground=false
                   if !keepBackgroundPresence || !enabled || authRejected {
                       clearGuest(close:true)
-                  } else if socket != nil {
-                      state="Retaining last activity in background"
+                      return
+                  }
+                  guard let s=socket else{return}
+                  // Stop guest artwork / foreground updates before changing the published activity.
+                  sendTask?.cancel()
+                  statusTask?.cancel();statusTask=nil
+                  resumeTask?.cancel()
+                  lifecycleRevision += 1
+                  let revision=lifecycleRevision
+                  endBackgroundLease()
+                  let now=Int64(Date().timeIntervalSince1970*1000)
+                  let activity=DiscordActivity(name:"Strata",details:"In the background",type:DiscordActivityType.playing.rawValue,statusDisplayType:DiscordStatusDisplayType.name.rawValue,timestamps:DiscordTimestamps(start:now,end:nil))
+                  let presence=DiscordPresence(activities:[activity],afk:false,since:now,status:"online")
+                  state="Publishing background activity"
+                  currentApp="Strata (background)"
+                  // A finite iOS task allows the status update to finish, not a permanent keepalive.
+                  backgroundLease=UIApplication.shared.beginBackgroundTask(withName:"Strata presence transition") {
+                      Task{@MainActor [weak self] in
+                          guard let self,self.lifecycleRevision==revision else{return}
+                          self.resumeTask?.cancel()
+                          self.endBackgroundLease()
+                      }
+                  }
+                  resumeTask=Task{
+                      defer {if lifecycleRevision==revision {endBackgroundLease()}}
+                      guard !Task.isCancelled,!foreground,enabled,socket===s else{return}
+                      await s.sendActivity(presence)
+                      guard !Task.isCancelled,!foreground,socket===s,lifecycleRevision==revision else{return}
+                      state="Background activity queued (visibility unverified)"
                   }
               }
               func setKeepBackgroundPresence(_ value:Bool){
@@ -250,11 +286,12 @@ jobs:
               private func replayOnReturn(){
                   guard let s=socket,let presence=lastPublishedPresence else{return}
                   resumeTask?.cancel()
-                  let prior=sendTask
+                  lifecycleRevision += 1
+                  endBackgroundLease()
                   resumeTask=Task{
-                      await prior?.value
                       guard !Task.isCancelled,foreground,enabled,socket===s else{return}
                       await s.retryNow()
+                      guard !Task.isCancelled,foreground,enabled,socket===s else{return}
                       await s.sendActivity(lastPublishedPresence ?? presence)
                   }
               }
@@ -343,6 +380,7 @@ jobs:
               private func clearGuest(close:Bool){
                   guest=nil;guestStart=nil;lastPublishedPresence=nil
                   resumeTask?.cancel();resumeTask=nil
+                  lifecycleRevision += 1;endBackgroundLease()
                   let previous=sendTask;previous?.cancel();sendTask=nil
                   statusTask?.cancel();statusTask=nil
                   if let s=socket{
@@ -357,8 +395,7 @@ jobs:
                   let returning = visible && !foreground
                   if !visible {
                       if foreground { enterBackground() }
-                      // Do not clear or publish a new activity just because iOS backgrounds the app.
-                      // The existing gateway survives only while iOS permits execution.
+                      // The background transition is published once; no repeated background updates.
                       return
                   }
                   if returning {
@@ -394,6 +431,7 @@ jobs:
                   }
                   guard Date() >= retryAfter else {return}
                   resumeTask?.cancel();resumeTask=nil
+                  lifecycleRevision += 1;endBackgroundLease()
                   lastPublishedPresence=nil
                   let previous=sendTask; previous?.cancel()
                   statusTask?.cancel();statusTask=nil
@@ -406,23 +444,24 @@ jobs:
                   let details = detected.isLauncher ? "Browsing apps and games" : (isGame ? "Playing via Strata" : "Using via Strata")
                   // Discord has no generic "using an app" activity type. Use Playing with accurate details.
                   var activity=DiscordActivity(name:detected.name,details:details,type:DiscordActivityType.playing.rawValue,statusDisplayType:DiscordStatusDisplayType.name.rawValue,timestamps:DiscordTimestamps(start:Int64(start.timeIntervalSince1970*1000),end:nil))
+                  let initial = DiscordPresence(activities:[activity],afk:false,since:Int64(start.timeIntervalSince1970*1000),status:"online")
+                  lastPublishedPresence=initial
                   let lookupIcons = showIcons && !detected.isLauncher
                   state="Connecting for \(detected.name)"
                   sendTask=Task{
                       await priorClose?.value
                       await previous?.value
                       if let oldSocket{await oldSocket.clearActivity();await oldSocket.close()}
-                      guard !Task.isCancelled,socket===s else{return}
+                      guard !Task.isCancelled,foreground,socket===s else{return}
                       await s.connect()
                       // Publish the name immediately; icon lookup must not block presence.
-                      let initial = DiscordPresence(activities:[activity],afk:false,since:Int64(start.timeIntervalSince1970*1000),status:"online")
-                      lastPublishedPresence=initial
+                      guard !Task.isCancelled,foreground,socket===s else{return}
                       await s.sendActivity(initial)
-                      if lookupIcons, !Task.isCancelled, socket === s, let url = await storeIcons.url(for:detected.id), !Task.isCancelled, socket === s {
+                      if lookupIcons, !Task.isCancelled, foreground, socket === s, let url = await storeIcons.url(for:detected.id), !Task.isCancelled, socket === s {
                           let asset = await DiscordRpcImage.external(url).resolve(cache:artworkCache) { image in
                               await fetchDiscordExternalAsset(session:BitChordHTTP.session,applicationId:DiscordPresenceClient.applicationId,token:credential,imageUrl:image)
                           }
-                          if let asset, !Task.isCancelled, socket === s {
+                          if let asset, !Task.isCancelled, foreground, socket === s {
                               activity.assets = DiscordAssets(largeImage:asset,largeText:detected.name)
                               activity.applicationId = DiscordPresenceClient.applicationId
                               let illustrated = DiscordPresence(activities:[activity],afk:false,since:Int64(start.timeIntervalSince1970*1000),status:"online")
@@ -461,14 +500,14 @@ jobs:
                               Picker("App classification",selection:Binding(get:{host.mode},set:{host.setMode($0)})){
                                   Text("Automatic (bundle category)").tag("auto");Text("Always show playing").tag("game");Text("Always show using").tag("app")
                               }
-                              Toggle("Keep activity when minimized",isOn:Binding(get:{host.keepBackgroundPresence},set:{host.setKeepBackgroundPresence($0)}))
-                              Text("Retains your last activity while iOS permits the gateway to stay connected. Long background periods or force-quitting may end presence. It reconnects when you return.")
+                              Toggle("Show background activity",isOn:Binding(get:{host.keepBackgroundPresence},set:{host.setKeepBackgroundPresence($0)}))
+                              Text("Shows Strata — In the background instead of the guest when minimized. Restores the guest when you return. iOS may suspend the gateway during longer background periods or after force-quitting.")
                               Toggle("Show public App Store icons",isOn:Binding(get:{host.showIcons},set:{host.setIcons($0)}))
                               Text("When enabled, Apple receives the guest bundle ID to look up its public icon. Private or modified local icons are not uploaded.")
                               Text("Strata is shown while browsing the launcher. Opening a guest switches presence to its app or game. Discord displays a Playing activity for both; the details distinguish them.")
                           }
                           Section("Privacy"){
-                              Text("Unofficial BitChord gateway. Discord may restrict accounts using it. Guest apps run in Strata's process and are not isolated from its Keychain. Enable only for trusted guests. Strata launcher and guest activity is shared; with background retention enabled, the last activity may remain visible while using another app. No other iOS apps are monitored.").font(.footnote)
+                              Text("Unofficial BitChord gateway. Discord may restrict accounts using it. Guest apps run in Strata's process and are not isolated from its Keychain. Enable only for trusted guests. Strata launcher and guest activity is shared; with background activity enabled, Discord can show that Strata is in the background while you use another app. No other iOS apps are monitored.").font(.footnote)
                           }
                       }
                       .navigationTitle("Discord RPC")
