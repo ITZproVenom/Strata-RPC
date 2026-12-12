@@ -1,0 +1,495 @@
+name: Strata BitChord RPC iPhoneOS
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/strata-bitchord-rpc.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch same upstream as working Laya
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init upstream
+          git -C upstream fetch --depth=1 https://github.com/maanya145/BitChord-iOS.git 390b05884987c018b2efffaef535a92d9f3d9999
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = 390b05884987c018b2efffaef535a92d9f3d9999
+          mkdir -p bridge/Sources/StrataRPCBridge
+          cp -R upstream/BitChordKit/Sources/BitChordCore bridge/Sources/
+          cp -R upstream/BitChordKit/Sources/Integrations bridge/Sources/
+          cat > bridge/Package.swift <<'EOF'
+          // swift-tools-version: 5.10
+          import PackageDescription
+          let package = Package(
+              name: "StrataRPCBridge",
+              platforms: [.iOS(.v17)],
+              products: [.library(name:"StrataRPCBridge",type:.dynamic,targets:["StrataRPCBridge"])],
+              targets: [.target(name:"BitChordCore"),.target(name:"Integrations",dependencies:["BitChordCore"]),.target(name:"StrataRPCBridge",dependencies:["BitChordCore","Integrations"])]
+          )
+          EOF
+          cat > bridge/Sources/StrataRPCBridge/StrataHost.swift <<'EOF'
+          import Foundation
+          import UIKit
+          import ObjectiveC.runtime
+          import SwiftUI
+          import Security
+          import BitChordCore
+          import Integrations
+          
+          private struct HostConfiguration {
+              let credential:String?
+              let username:String
+              let enabled:Bool
+              let mode:String
+              let showIcons:Bool
+              static func read()->HostConfiguration {
+                  let credential = Vault.get("credential")
+                  return HostConfiguration(credential:credential,username:Vault.get("username") ?? "",enabled:credential != nil && Vault.get("enabled") == "1",mode:Vault.get("mode") ?? "auto",showIcons:Vault.get("icons") == "1")
+              }
+          }
+          private var initialHostConfiguration:HostConfiguration?
+          @_cdecl("StrataRPCCaptureHostConfiguration")
+          public func strataRPCCaptureHostConfiguration() {
+              initialHostConfiguration = HostConfiguration.read()
+          }
+          @_cdecl("StrataRPCStart")
+          public func strataRPCStart() {
+              DispatchQueue.main.async { StrataHost.shared.start() }
+          }
+          
+          @_cdecl("StrataRPCOpenSettings")
+          public func strataRPCOpenSettings() {
+              DispatchQueue.main.async { StrataHost.shared.openMenu() }
+          }
+
+          private struct StoreIconResponse: Decodable {
+              struct Item: Decodable {
+                  let bundleId: String?
+                  let artworkUrl100: String?
+                  let artworkUrl512: String?
+              }
+              let results: [Item]
+          }
+          private actor StoreIcons {
+              private var cache: [String:String] = [:]
+              func url(for id:String) async -> String? {
+                  if let hit = cache[id] { return hit }
+                  var c = URLComponents(string:"https://itunes.apple.com/lookup")!
+                  c.queryItems = [URLQueryItem(name:"bundleId",value:id),URLQueryItem(name:"country",value:Locale.current.region?.identifier.lowercased() ?? "us")]
+                  guard let url = c.url else { return nil }
+                  do {
+                      var req = URLRequest(url:url)
+                      req.timeoutInterval = 5
+                      let (data, response) = try await URLSession.shared.data(for:req)
+                      guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+                      let item = try JSONDecoder().decode(StoreIconResponse.self,from:data).results.first { $0.bundleId == id }
+                      guard let raw = item?.artworkUrl512 ?? item?.artworkUrl100, let u = URL(string:raw), u.scheme == "https", let h = u.host?.lowercased(), h == "mzstatic.com" || h.hasSuffix(".mzstatic.com") else { return nil }
+                      cache[id] = raw
+                      return raw
+                  } catch { return nil }
+              }
+          }
+
+          private enum Vault {
+              static let service = "com.kdt.LiveContainer2.bitchord-rpc.v1"
+              static func query(_ account:String, service:String = service) -> [String:Any] {
+                  [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:service,kSecAttrAccount as String:account]
+              }
+              static func get(_ account:String, service:String = service) -> String? {
+                  var q=query(account,service:service)
+                  q[kSecReturnData as String]=true; q[kSecMatchLimit as String]=kSecMatchLimitOne
+                  var item:CFTypeRef?
+                  guard SecItemCopyMatching(q as CFDictionary,&item)==errSecSuccess,let data=item as? Data else{return nil}
+                  return String(data:data,encoding:.utf8)
+              }
+              static func put(_ value:String,_ account:String)->Bool {
+                  var q=query(account)
+                  let attrs=[kSecValueData as String:Data(value.utf8)]
+                  let rc=SecItemUpdate(q as CFDictionary,attrs as CFDictionary)
+                  if rc==errSecSuccess{return true}
+                  guard rc==errSecItemNotFound else{return false}
+                  q[kSecValueData as String]=Data(value.utf8)
+                  q[kSecAttrAccessible as String]=kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                  return SecItemAdd(q as CFDictionary,nil)==errSecSuccess
+              }
+              static func delete(_ account:String) { SecItemDelete(query(account) as CFDictionary) }
+          }
+          
+          // Read only the runtime's published guest identity. Do not bypass guest isolation.
+          private func runtimeValue(_ name:String) -> AnyObject? {
+              let cls: AnyClass = UserDefaults.self
+              let sel = NSSelectorFromString(name)
+              guard let method = class_getClassMethod(cls,sel) else { return nil }
+              typealias Getter = @convention(c) (AnyClass,Selector) -> Unmanaged<AnyObject>?
+              let fn = unsafeBitCast(method_getImplementation(method),to:Getter.self)
+              return fn(cls,sel)?.takeUnretainedValue()
+          }
+          private struct Guest:Equatable {
+              let id:String
+              let name:String
+              let game:Bool
+              var isLauncher:Bool { id == "strata.launcher.local" }
+              static func launcher()->Guest? {
+                  let bundle = Bundle.main
+                  // A LiveProcess waiting for a guest is not the launcher.
+                  guard bundle.bundleURL.pathExtension == "app",
+                        bundle.bundleIdentifier?.lowercased().hasPrefix("com.kdt.livecontainer") == true else { return nil }
+                  return Guest(id:"strata.launcher.local",name:"Strata",game:false)
+              }
+              static func current()->Guest? {
+                  let bundle = Bundle.main
+                  let liveInfo = runtimeValue("guestAppInfo") as? [String:Any] ?? [:]
+                  let info = bundle.infoDictionary ?? [:]
+                  let runtimeID = runtimeValue("lcGuestAppId") as? String
+                  let originalID = liveInfo["LCOrignalBundleIdentifier"] as? String ?? liveInfo["LCOriginalBundleIdentifier"] as? String ?? info["LCOrignalBundleIdentifier"] as? String ?? info["LCOriginalBundleIdentifier"] as? String
+                  let fallback = bundle.bundlePath.hasSuffix(".appex") || bundle.bundlePath.hasSuffix("/App.app") || bundle.bundlePath.hasSuffix("/LiveContainer.app") ? nil : bundle.bundleIdentifier
+                  let id = [originalID,runtimeID,fallback].compactMap{$0}.first{!$0.isEmpty && !$0.lowercased().hasPrefix("com.kdt.livecontainer") && !$0.lowercased().hasPrefix("com.sidestore")}
+                  guard let id else {return nil}
+                  let name = liveInfo["CFBundleDisplayName"] as? String ?? liveInfo["CFBundleName"] as? String ?? liveInfo["displayName"] as? String ?? (bundle.bundleIdentifier == id ? (info["CFBundleDisplayName"] as? String ?? info["CFBundleName"] as? String) : nil) ?? id
+                  let category = (liveInfo["LSApplicationCategoryType"] as? String ?? info["LSApplicationCategoryType"] as? String ?? "").lowercased()
+                  return Guest(id:id,name:String(name.prefix(128)),game:category.contains("game"))
+              }
+          }
+          
+          @MainActor
+          final class StrataHost:NSObject,ObservableObject {
+              static let shared=StrataHost()
+              private var timer:Timer?
+              private let storeIcons = StoreIcons()
+              private let artworkCache = DiscordArtworkCache()
+              private weak var installedWindow:UIWindow?
+              private weak var menuButton:UIButton?
+              private var socket:DiscordGatewaySocket?
+              private var credential:String?
+              private var guest:Guest?
+              private var guestStart:Date?
+              private var sendTask:Task<Void,Never>?
+              private var validationTask:Task<Void,Never>?
+              private var generation=0
+              private var authRejected=false
+              private var foreground=false
+              private var closeTask:Task<Void,Never>?
+              private var statusTask:Task<Void,Never>?
+              private var hostConfiguration:HostConfiguration?
+              private var retryAfter:Date = .distantPast
+              @Published var accountName=""
+              @Published var connected=false
+              @Published var enabled=false
+              @Published var validating=false
+              @Published var state="Disconnected"
+              @Published var currentApp="Launcher"
+              @Published var mode="auto"
+              @Published var legacyAvailable=false
+              @Published var showIcons = false
+              func start(){
+                  guard timer==nil else{return}
+                  hostConfiguration = initialHostConfiguration
+                  initialHostConfiguration = nil
+                  refreshConfiguration()
+                  legacyAvailable = false
+                  let nc=NotificationCenter.default
+                  nc.addObserver(self,selector:#selector(active),name:UIApplication.didBecomeActiveNotification,object:nil)
+                  nc.addObserver(self,selector:#selector(active),name:UIScene.didActivateNotification,object:nil)
+                  nc.addObserver(self,selector:#selector(inactive),name:UIScene.didEnterBackgroundNotification,object:nil)
+                  nc.addObserver(self,selector:#selector(inactive),name:UIApplication.didEnterBackgroundNotification,object:nil)
+                  foreground=isForeground()
+                  let t=Timer(timeInterval:1.0,repeats:true){_ in Task{@MainActor in StrataHost.shared.tick()}}
+                  RunLoop.main.add(t,forMode:.common);timer=t
+                  tick()
+              }
+              private func isForeground()->Bool {
+                  let app = UIApplication.shared
+                  return app.applicationState == .active || app.connectedScenes.contains{ $0.activationState == .foregroundActive }
+              }
+              private func refreshConfiguration(){
+                  // Only read the host's own Keychain before a guest is running.
+                  // Guests use the explicitly enabled in-memory host snapshot, never a copied token on disk.
+                  if Guest.current() == nil && Guest.launcher() != nil {
+                      hostConfiguration = HostConfiguration.read()
+                  }
+                  guard let config = hostConfiguration else { return }
+                  credential=config.credential
+                  accountName=config.username
+                  connected=credential != nil
+                  enabled=connected && config.enabled
+                  mode=config.mode
+                  showIcons=config.showIcons
+              }
+              @objc private func active(){
+                  foreground=isForeground()
+                  refreshConfiguration()
+                  retryAfter = .distantPast
+                  tick()
+              }
+              @objc private func inactive(){
+                  foreground=isForeground()
+                  if !foreground { clearGuest(close:true) }
+              }
+              private func window()->UIWindow?{
+                  UIApplication.shared.connectedScenes.compactMap{$0 as? UIWindowScene}.flatMap(\.windows).first{$0.isKeyWindow}
+              }
+              private func installMenu(){
+                  guard guest==nil, Guest.current()==nil, let w=window() else{menuButton?.removeFromSuperview();menuButton=nil;return}
+                  // Keep a persistent launcher-only entry, not a launch-time prompt.
+                  if let b=menuButton,b.superview===w{return}
+                  menuButton?.removeFromSuperview()
+                  let b=UIButton(type:.system)
+                  var config=UIButton.Configuration.filled()
+                  config.title="Configure RPC"
+                  config.image=UIImage(systemName:"gamecontroller")
+                  config.imagePadding=5
+                  config.baseBackgroundColor = .systemIndigo
+                  config.cornerStyle = .capsule
+                  b.configuration=config
+                  b.accessibilityIdentifier="Strata.ConfigureRPC"
+                  b.translatesAutoresizingMaskIntoConstraints=false
+                  b.addTarget(self,action:#selector(openMenu),for:.touchUpInside)
+                  w.addSubview(b)
+                  NSLayoutConstraint.activate([
+                      b.topAnchor.constraint(equalTo:w.safeAreaLayoutGuide.topAnchor,constant:5),
+                      b.trailingAnchor.constraint(equalTo:w.safeAreaLayoutGuide.trailingAnchor,constant:-10),
+                      b.heightAnchor.constraint(greaterThanOrEqualToConstant:34)
+                  ])
+                  menuButton=b;installedWindow=w
+              }
+              @objc func openMenu(){
+                  guard Guest.current()==nil,var top=window()?.rootViewController else{return}
+                  while let p=top.presentedViewController{top=p}
+                  guard !(top is UIHostingController<StrataSettings>) else{return}
+                  let vc=UIHostingController(rootView:StrataSettings(host:self))
+                  vc.modalPresentationStyle = .pageSheet
+                  top.present(vc,animated:true)
+              }
+              func importExisting(){
+                  guard let value=Vault.get("manual-test-credential",service:"com.kdt.LiveContainer2.strata-presence.v1") else{state="No old saved account available";return}
+                  validate(value,legacy:true)
+              }
+              func validate(_ raw:String,legacy:Bool=false){
+                  let value=raw.trimmingCharacters(in:.whitespacesAndNewlines)
+                  guard !value.isEmpty,!validating else{return}
+                  generation += 1
+                  let gen=generation
+                  validating=true;state="Validating with Discord"
+                  validationTask=Task{
+                      let user=await DiscordAccountService.fetchUserInfo(session:BitChordHTTP.session,token:value)
+                      guard gen==generation,!Task.isCancelled else{return}
+                      validating=false
+                      guard let user else{state=connected ? "New credential rejected or unavailable; existing account retained" : "Discord rejected this credential or is unavailable";return}
+                      guard Vault.put(value,"credential"),Vault.put(user.username,"username") else{state="Keychain save failed";return}
+                      clearGuest(close:true)
+                      credential=value;accountName=user.username;connected=true;authRejected=false
+                      if legacy {SecItemDelete(Vault.query("manual-test-credential",service:"com.kdt.LiveContainer2.strata-presence.v1") as CFDictionary);legacyAvailable=false}
+                      setEnabled(true)
+                      if guest == nil { state="Connected; waiting for active Strata session" }
+                  }
+              }
+              func setEnabled(_ value:Bool){
+                  guard !value || connected else{return}
+                  guard Vault.put(value ? "1":"0","enabled") else{state="Unable to save setting";return}
+                  enabled=value
+                  hostConfiguration = HostConfiguration.read()
+                  if !value{clearGuest(close:true);state="Sharing disabled"}
+                  else{tick()}
+              }
+              func setIcons(_ value:Bool) {
+                  guard Vault.put(value ? "1":"0","icons") else { return }
+                  showIcons = value
+                  hostConfiguration = HostConfiguration.read()
+                  if guest != nil { guest = nil; tick() }
+              }
+              func setMode(_ value:String){guard Vault.put(value,"mode") else{return};mode=value;hostConfiguration=HostConfiguration.read();let prior=guest;guest=nil;guestStart=nil;if prior != nil{tick()}}
+              func disconnect(){
+                  generation += 1; validationTask?.cancel();validationTask=nil;validating=false
+                  enabled=false;connected=false;credential=nil;accountName="";authRejected=false
+                  Vault.delete("credential");Vault.delete("username");Vault.delete("enabled")
+                  hostConfiguration = HostConfiguration.read()
+                  SecItemDelete(Vault.query("manual-test-credential",service:"com.kdt.LiveContainer2.strata-presence.v1") as CFDictionary)
+                  legacyAvailable=false
+                  clearGuest(close:true);state="Disconnected"
+              }
+              private func clearGuest(close:Bool){
+                  guest=nil;guestStart=nil
+                  let previous=sendTask;previous?.cancel();sendTask=nil
+                  statusTask?.cancel();statusTask=nil
+                  if let s=socket{
+                      socket=nil
+                      let priorClose=closeTask
+                      closeTask=Task{await priorClose?.value;await previous?.value;await s.clearActivity();await s.close()}
+                  }
+              }
+              private func tick(){
+                  // Reconcile lifecycle even if a guest replaces UIKit's notification handlers.
+                  let visible = isForeground()
+                  if visible && !foreground {
+                      foreground=true
+                      refreshConfiguration()
+                      retryAfter = .distantPast
+                  } else if !visible && foreground {
+                      foreground=false
+                      clearGuest(close:true)
+                  }
+                  let detected = Guest.current() ?? Guest.launcher()
+                  currentApp = detected?.name ?? "Waiting for guest runtime"
+                  // Existing native launcher settings entry calls the compatibility shim.
+                  menuButton?.removeFromSuperview();menuButton=nil
+                  if let detected, credential == nil {
+                      // Guest Keychain access is intentionally not overridden.
+                      state = "Guest detected; account unavailable in this runtime"
+                      NSLog("[StrataRPC] Guest detected; RPC account unavailable in runtime")
+                  }
+                  guard foreground,visible,enabled,let credential,let detected,!authRejected else{
+                      if guest != nil || socket != nil{clearGuest(close:true)}
+                      return
+                  }
+                  if guest==detected,let s=socket{
+                      guard statusTask == nil else {return}
+                      statusTask=Task{
+                          defer { if socket===s {statusTask=nil} }
+                          let rejected=await s.isAuthenticationRejected()
+                          let ready=await s.isConnected()
+                          guard socket===s else{return}
+                          if rejected{authRejected=true;state="Authentication rejected; reconnect explicitly";clearGuest(close:true)}
+                          else{state=ready ? "Gateway ready; activity queued (visibility unverified)" : "Connecting / resuming"}
+                      }
+                      return
+                  }
+                  guard Date() >= retryAfter else {return}
+                  let previous=sendTask; previous?.cancel()
+                  statusTask?.cancel();statusTask=nil
+                  let priorClose=closeTask
+                  let oldSocket=socket
+                  let s=DiscordGatewaySocket(token:credential)
+                  socket=s;guest=detected
+                  let start=Date();guestStart=start
+                  let isGame=mode=="game" || (mode=="auto" && detected.game)
+                  let details = detected.isLauncher ? "Browsing apps and games" : (isGame ? "Playing via Strata" : "Using via Strata")
+                  // Discord has no generic "using an app" activity type. Use Playing with accurate details.
+                  var activity=DiscordActivity(name:detected.name,details:details,type:DiscordActivityType.playing.rawValue,statusDisplayType:DiscordStatusDisplayType.name.rawValue,timestamps:DiscordTimestamps(start:Int64(start.timeIntervalSince1970*1000),end:nil))
+                  let lookupIcons = showIcons && !detected.isLauncher
+                  state="Connecting for \(detected.name)"
+                  sendTask=Task{
+                      await priorClose?.value
+                      await previous?.value
+                      if let oldSocket{await oldSocket.clearActivity();await oldSocket.close()}
+                      guard !Task.isCancelled,socket===s else{return}
+                      await s.connect()
+                      // Publish the name immediately; icon lookup must not block presence.
+                      await s.sendActivity(DiscordPresence(activities:[activity],afk:false,since:Int64(start.timeIntervalSince1970*1000),status:"online"))
+                      if lookupIcons, !Task.isCancelled, socket === s, let url = await storeIcons.url(for:detected.id), !Task.isCancelled, socket === s {
+                          let asset = await DiscordRpcImage.external(url).resolve(cache:artworkCache) { image in
+                              await fetchDiscordExternalAsset(session:BitChordHTTP.session,applicationId:DiscordPresenceClient.applicationId,token:credential,imageUrl:image)
+                          }
+                          if let asset, !Task.isCancelled, socket === s {
+                              activity.assets = DiscordAssets(largeImage:asset,largeText:detected.name)
+                              activity.applicationId = DiscordPresenceClient.applicationId
+                              await s.sendActivity(DiscordPresence(activities:[activity],afk:false,since:Int64(start.timeIntervalSince1970*1000),status:"online"))
+                          }
+                      }
+                      guard !Task.isCancelled,socket===s else{return}
+                      if await s.isAuthenticationRejected(){authRejected=true;state="Authentication rejected; reconnect explicitly";clearGuest(close:true)}
+                      else{state=await s.isConnected() ? "Gateway ready; activity queued (visibility unverified)" : "Connecting / resuming"}
+                  }
+              }
+          }
+          
+          private struct StrataSettings:View{
+              @ObservedObject var host:StrataHost
+              @Environment(\.dismiss) var dismiss
+              @State var input=""
+              @State var consent=false
+              var body:some View{
+                  NavigationStack{
+                      Form{
+                          Section("Connection"){
+                              Text(host.state)
+                              Text(host.currentApp).foregroundStyle(.secondary)
+                              if host.connected{
+                                  Text(host.accountName)
+                                  Toggle("Share Strata and guest activity",isOn:Binding(get:{host.enabled},set:{host.setEnabled($0)}))
+                                  Button("Disconnect and forget account",role:.destructive){host.disconnect()}
+                              }
+                              Toggle("I understand the account and guest privacy risks",isOn:$consent)
+                              SecureField("Account credential",text:$input).textContentType(.password).autocorrectionDisabled().textInputAutocapitalization(.never)
+                              Button("Validate and connect"){let value=input;input="";host.validate(value)}.disabled(!consent || input.isEmpty || host.validating)
+                          }
+                          Section("Activity"){
+                              Picker("App classification",selection:Binding(get:{host.mode},set:{host.setMode($0)})){
+                                  Text("Automatic (bundle category)").tag("auto");Text("Always show playing").tag("game");Text("Always show using").tag("app")
+                              }
+                              Toggle("Show public App Store icons",isOn:Binding(get:{host.showIcons},set:{host.setIcons($0)}))
+                              Text("When enabled, Apple receives the guest bundle ID to look up its public icon. Private or modified local icons are not uploaded.")
+                              Text("Strata is shown while browsing the launcher. Opening a guest switches presence to its app or game. Discord displays a Playing activity for both; the details distinguish them.")
+                          }
+                          Section("Privacy"){
+                              Text("Unofficial BitChord gateway. Discord may restrict accounts using it. Guest apps run in Strata's process and are not isolated from its Keychain. Enable only for trusted guests. Foreground Strata launcher and guest activity is shared; no other iOS apps are monitored.").font(.footnote)
+                          }
+                      }
+                      .navigationTitle("Discord RPC")
+                      .toolbar{ToolbarItem(placement:.confirmationAction){Button("Done"){dismiss()}}}
+                  }
+              }
+          }
+          EOF
+          cat > bridge/Loader.m <<'EOF'
+          #import <Foundation/Foundation.h>
+          extern void StrataRPCStart(void);
+          extern void StrataRPCCaptureHostConfiguration(void);
+          extern void StrataRPCOpenSettings(void);
+          // The existing SwiftUI settings entry resolves this class and selector dynamically.
+          @interface SRPCGateway : NSObject
+          + (instancetype)shared;
+          + (instancetype)sharedInstance;
+          - (void)settings;
+          @end
+          @implementation SRPCGateway
+          + (instancetype)shared { static SRPCGateway *g; static dispatch_once_t once; dispatch_once(&once, ^{g=[self new];}); return g; }
+          + (instancetype)sharedInstance { return [self shared]; }
+          - (void)settings { StrataRPCOpenSettings(); }
+          @end
+          __attribute__((constructor)) static void initStrataRPC(void) {
+              NSString *path = NSBundle.mainBundle.bundlePath;
+              if ([path.pathExtension isEqualToString:@"appex"] && ![path.lastPathComponent isEqualToString:@"LiveProcess.appex"]) return;
+              StrataRPCCaptureHostConfiguration();
+              dispatch_async(dispatch_get_main_queue(), ^{ StrataRPCStart(); });
+          }
+          EOF
+      - name: Compile device framework
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          cd bridge
+          xcodebuild -scheme StrataRPCBridge -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/StrataRPC" CODE_SIGNING_ALLOWED=NO ARCHS=arm64 build 2>&1 | tee "$RUNNER_TEMP/strata-build.log"
+      - name: Save build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-build-log
+          path: ${{ runner.temp }}/strata-build.log
+          if-no-files-found: ignore
+      - name: Verify and package device code
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/StrataRPC/Build/Products/Release-iphoneos/PackageFrameworks"
+          f="$root/StrataRPCBridge.framework"
+          mkdir -p evidence/HostSources
+          file "$f/StrataRPCBridge" | grep -E 'dynamically linked shared library.*arm64|arm64.*dynamically linked shared library'
+          cp -R "$f" evidence/
+          xcrun --sdk iphoneos clang -target arm64-apple-ios17.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -fobjc-arc -dynamiclib bridge/Loader.m -F"$root" -framework StrataRPCBridge -framework Foundation -install_name @rpath/StrataPresence.dylib -o evidence/StrataPresence.dylib
+          install_name_tool -change @rpath/StrataRPCBridge.framework/StrataRPCBridge @loader_path/StrataRPCBridge.framework/StrataRPCBridge evidence/StrataPresence.dylib
+          nm -gU "$f/StrataRPCBridge" | grep '_StrataRPCStart'
+          otool -L evidence/StrataPresence.dylib
+          diff -qr upstream/BitChordKit/Sources/Integrations bridge/Sources/Integrations
+          cp upstream/LICENSE upstream/THIRD-PARTY-NOTICES.md evidence/
+          cp bridge/Loader.m bridge/Package.swift bridge/Sources/StrataRPCBridge/StrataHost.swift evidence/HostSources/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strata-bitchord-rpc-device
+          path: evidence/
+          if-no-files-found: error
