@@ -257,10 +257,17 @@ jobs:
                   let revision=lifecycleRevision
                   endBackgroundLease()
                   let now=Int64(Date().timeIntervalSince1970*1000)
-                  let activity=DiscordActivity(name:"Strata",details:"In the background",type:DiscordActivityType.playing.rawValue,statusDisplayType:DiscordStatusDisplayType.name.rawValue,timestamps:DiscordTimestamps(start:now,end:nil))
+                  let name = guest?.name ?? "Strata"
+                  // Copy the foreground card to retain its icon and application ID.
+                  // Keep the foreground cache untouched so resume restores the original details.
+                  var activity = lastPublishedPresence?.activities?.compactMap { $0 }.first ?? DiscordActivity(name:name,type:DiscordActivityType.playing.rawValue,statusDisplayType:DiscordStatusDisplayType.name.rawValue)
+                  activity.name = name
+                  activity.details = "Strata is in the background"
+                  activity.state = nil
+                  activity.timestamps = DiscordTimestamps(start:now,end:nil)
                   let presence=DiscordPresence(activities:[activity],afk:false,since:now,status:"online")
                   state="Publishing background activity"
-                  currentApp="Strata (background)"
+                  currentApp=name + " (background)"
                   // A finite iOS task allows the status update to finish, not a permanent keepalive.
                   backgroundLease=UIApplication.shared.beginBackgroundTask(withName:"Strata presence transition") {
                       Task{@MainActor [weak self] in
@@ -501,13 +508,13 @@ jobs:
                                   Text("Automatic (bundle category)").tag("auto");Text("Always show playing").tag("game");Text("Always show using").tag("app")
                               }
                               Toggle("Show background activity",isOn:Binding(get:{host.keepBackgroundPresence},set:{host.setKeepBackgroundPresence($0)}))
-                              Text("Shows Strata — In the background instead of the guest when minimized. Restores the guest when you return. iOS may suspend the gateway during longer background periods or after force-quitting.")
+                              Text("Shows the last active app or game with a Strata background label when minimized. Restores its normal activity when you return. iOS may suspend the gateway during longer background periods or after force-quitting.")
                               Toggle("Show public App Store icons",isOn:Binding(get:{host.showIcons},set:{host.setIcons($0)}))
                               Text("When enabled, Apple receives the guest bundle ID to look up its public icon. Private or modified local icons are not uploaded.")
                               Text("Strata is shown while browsing the launcher. Opening a guest switches presence to its app or game. Discord displays a Playing activity for both; the details distinguish them.")
                           }
                           Section("Privacy"){
-                              Text("Unofficial BitChord gateway. Discord may restrict accounts using it. Guest apps run in Strata's process and are not isolated from its Keychain. Enable only for trusted guests. Strata launcher and guest activity is shared; with background activity enabled, Discord can show that Strata is in the background while you use another app. No other iOS apps are monitored.").font(.footnote)
+                              Text("Unofficial BitChord gateway. Discord may restrict accounts using it. Guest apps run in Strata's process and are not isolated from its Keychain. Enable only for trusted guests. Strata launcher and guest activity is shared; with background activity enabled, Discord can show the last active guest and that Strata is in the background while you use another app. No other iOS apps are monitored.").font(.footnote)
                           }
                       }
                       .navigationTitle("Discord RPC")
