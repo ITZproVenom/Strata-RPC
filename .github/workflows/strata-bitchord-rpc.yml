@@ -179,6 +179,9 @@ jobs:
               private var guestStart:Date?
               private var lastPublishedPresence:DiscordPresence?
               private var resumeTask:Task<Void,Never>?
+              private var iconTask:Task<Void,Never>?
+              private var iconRevision=0
+              @Published var iconStatus="No artwork requested"
               private var backgroundLease:UIBackgroundTaskIdentifier = .invalid
               private var lifecycleRevision=0
               private var sendTask:Task<Void,Never>?
@@ -288,6 +291,8 @@ jobs:
                       defer {if lifecycleRevision==revision {endBackgroundLease()}}
                       guard !Task.isCancelled,!foreground,enabled,socket===s else{return}
                       await s.sendActivity(presence)
+                      // Allow an already-started public artwork request to complete during the finite transition lease.
+                      await iconTask?.value
                       guard !Task.isCancelled,!foreground,socket===s,lifecycleRevision==revision else{return}
                       state="Background activity queued (visibility unverified)"
                   }
@@ -394,6 +399,8 @@ jobs:
               }
               private func clearGuest(close:Bool){
                   guest=nil;guestStart=nil;lastPublishedPresence=nil
+                  iconRevision += 1;iconTask?.cancel();iconTask=nil
+                  iconStatus="No artwork requested"
                   resumeTask?.cancel();resumeTask=nil
                   lifecycleRevision += 1;endBackgroundLease()
                   let previous=sendTask;previous?.cancel();sendTask=nil
@@ -434,6 +441,7 @@ jobs:
                   if guest==detected,let s=socket{
                       if returning {
                           replayOnReturn()
+                          if showIcons && !detected.isLauncher && iconTask == nil { resolveArtwork(for:detected,socket:s,credential:credential) }
                       }
                       guard statusTask == nil else {return}
                       statusTask=Task{
@@ -450,6 +458,7 @@ jobs:
                   resumeTask?.cancel();resumeTask=nil
                   lifecycleRevision += 1;endBackgroundLease()
                   lastPublishedPresence=nil
+                  iconRevision += 1;iconTask?.cancel();iconTask=nil
                   let previous=sendTask; previous?.cancel()
                   statusTask?.cancel();statusTask=nil
                   let priorClose=closeTask
@@ -460,10 +469,10 @@ jobs:
                   let isGame=mode=="game" || (mode=="auto" && detected.game)
                   let details = detected.isLauncher ? "Browsing apps and games" : (isGame ? "Playing via Strata" : "Using via Strata")
                   // Discord has no generic "using an app" activity type. Use Playing with accurate details.
-                  var activity=DiscordActivity(name:detected.name,details:details,type:DiscordActivityType.playing.rawValue,statusDisplayType:DiscordStatusDisplayType.name.rawValue,timestamps:DiscordTimestamps(start:Int64(start.timeIntervalSince1970*1000),end:nil))
+                  let activity=DiscordActivity(name:detected.name,details:details,type:DiscordActivityType.playing.rawValue,statusDisplayType:DiscordStatusDisplayType.name.rawValue,timestamps:DiscordTimestamps(start:Int64(start.timeIntervalSince1970*1000),end:nil))
                   let initial = DiscordPresence(activities:[activity],afk:false,since:Int64(start.timeIntervalSince1970*1000),status:"online")
                   lastPublishedPresence=initial
-                  let lookupIcons = showIcons && !detected.isLauncher
+                  iconStatus = showIcons ? (detected.isLauncher ? "Launcher artwork not configured" : "Looking up public artwork") : "Public artwork disabled"
                   state="Connecting for \(detected.name)"
                   sendTask=Task{
                       await priorClose?.value
@@ -473,22 +482,57 @@ jobs:
                       await s.connect()
                       // Publish the name immediately; icon lookup must not block presence.
                       guard !Task.isCancelled,foreground,socket===s else{return}
-                      await s.sendActivity(initial)
-                      if lookupIcons, !Task.isCancelled, foreground, socket === s, let url = await storeIcons.url(for:detected.id), !Task.isCancelled, socket === s {
-                          let asset = await DiscordRpcImage.external(url).resolve(cache:artworkCache) { image in
-                              await fetchDiscordExternalAsset(session:BitChordHTTP.session,applicationId:DiscordPresenceClient.applicationId,token:credential,imageUrl:image)
-                          }
-                          if let asset, !Task.isCancelled, foreground, socket === s {
-                              activity.assets = DiscordAssets(largeImage:asset,largeText:detected.name)
-                              activity.applicationId = DiscordPresenceClient.applicationId
-                              let illustrated = DiscordPresence(activities:[activity],afk:false,since:Int64(start.timeIntervalSince1970*1000),status:"online")
-                              lastPublishedPresence=illustrated
-                              await s.sendActivity(illustrated)
-                          }
-                      }
+                      await s.sendActivity(lastPublishedPresence ?? initial)
                       guard !Task.isCancelled,socket===s else{return}
                       if await s.isAuthenticationRejected(){authRejected=true;state="Authentication rejected; reconnect explicitly";clearGuest(close:true)}
                       else{state=await s.isConnected() ? "Gateway ready; activity queued (visibility unverified)" : "Connecting / resuming"}
+                  }
+                  if showIcons && !detected.isLauncher {
+                      resolveArtwork(for:detected,socket:s,credential:credential)
+                  }
+              }
+              private func resolveArtwork(for detected:Guest,socket s:DiscordGatewaySocket,credential:String){
+                  guard showIcons,iconTask==nil,!detected.isLauncher else{return}
+                  if lastPublishedPresence?.activities?.compactMap({$0}).first?.assets != nil {return}
+                  iconRevision += 1
+                  let revision=iconRevision
+                  iconStatus="Looking up public artwork"
+                  iconTask=Task{
+                      defer{if iconRevision==revision {iconTask=nil}}
+                      guard let url=await storeIcons.url(for:detected.id) else{
+                          if iconRevision==revision && !Task.isCancelled {iconStatus="No public artwork for this bundle ID"}
+                          return
+                      }
+                      guard !Task.isCancelled,iconRevision==revision,socket===s else{return}
+                      iconStatus="Resolving Discord artwork"
+                      let asset = await DiscordRpcImage.external(url).resolve(cache:artworkCache) { image in
+                          await fetchDiscordExternalAsset(session:BitChordHTTP.session,applicationId:DiscordPresenceClient.applicationId,token:credential,imageUrl:image)
+                      }
+                      guard !Task.isCancelled,iconRevision==revision,socket===s,enabled,showIcons else{return}
+                      guard let asset, var cached=lastPublishedPresence,var activity=cached.activities?.compactMap({$0}).first else{
+                          iconStatus="Artwork unavailable";return
+                      }
+                      activity.assets=DiscordAssets(largeImage:asset,largeText:detected.name)
+                      activity.applicationId=DiscordPresenceClient.applicationId
+                      cached.activities=[activity]
+                      lastPublishedPresence=cached
+                      iconStatus=asset.hasPrefix("mp:") ? "Discord media asset resolved" : "Public URL fallback; display unverified"
+                      if foreground {
+                          // Initial send uses the newest cached payload; do not race a socket still being initialized.
+                          let prior=sendTask
+                          await prior?.value
+                          guard !Task.isCancelled,iconRevision==revision,socket===s,foreground else{return}
+                          await s.sendActivity(cached)
+                      } else if keepBackgroundPresence && backgroundLease != .invalid {
+                          // Match the existing background activity, including its time, rather than re-publishing foreground text.
+                          let now=Int64(Date().timeIntervalSince1970*1000)
+                          activity.details="Strata is in the background"
+                          activity.state=nil
+                          activity.timestamps=DiscordTimestamps(start:now,end:nil)
+                          cached.activities=[activity]
+                          cached.since=now
+                          await s.sendActivity(cached)
+                      }
                   }
               }
           }
@@ -520,6 +564,7 @@ jobs:
                               Toggle("Show background activity",isOn:Binding(get:{host.keepBackgroundPresence},set:{host.setKeepBackgroundPresence($0)}))
                               Text("Shows the last active app or game with a Strata background label when minimized. Restores its normal activity when you return. iOS may suspend the gateway during longer background periods or after force-quitting.")
                               Toggle("Show public app icons",isOn:Binding(get:{host.showIcons},set:{host.setIcons($0)}))
+                              Text(host.iconStatus).font(.footnote).foregroundStyle(.secondary)
                               Text("When enabled, public artwork comes from the App Store or a verified upstream project. Apple may receive the guest bundle ID for App Store lookup. Private or modified local icons are not uploaded.")
                               Text("Strata is shown while browsing the launcher. Opening a guest switches presence to its app or game. Discord displays a Playing activity for both; the details distinguish them.")
                           }
