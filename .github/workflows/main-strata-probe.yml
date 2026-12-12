@@ -1,0 +1,74 @@
+name: Main Strata compatibility probe
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/main-strata-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Build opt-in launcher compatibility probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          cat > output/StrataProbe.m <<'EOF'
+          #import <Foundation/Foundation.h>
+          #import <UIKit/UIKit.h>
+          static BOOL shown = NO;
+          static id observer = nil;
+          static BOOL IsOriginalLauncher(void) {
+              NSBundle *bundle = NSBundle.mainBundle;
+              return [bundle.bundleIdentifier.lowercaseString isEqualToString:@"com.kdt.livecontainer"] &&
+                  [bundle.bundlePath.pathExtension isEqualToString:@"app"];
+          }
+          static void TryShow(void) {
+              if (shown || !IsOriginalLauncher()) return;
+              UIApplication *app = UIApplication.sharedApplication;
+              if (app.applicationState != UIApplicationStateActive) return;
+              UIWindow *window = nil;
+              for (UIScene *scene in app.connectedScenes) {
+                  if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
+                  for (UIWindow *candidate in ((UIWindowScene *)scene).windows) {
+                      if (candidate.isKeyWindow) { window = candidate; break; }
+                  }
+                  if (window) break;
+              }
+              UIViewController *top = window.rootViewController;
+              if (!top || !top.viewIfLoaded.window) return;
+              while (top.presentedViewController) top = top.presentedViewController;
+              if ([top isKindOfClass:UIAlertController.class]) return;
+              shown = YES;
+              if (observer) { [NSNotificationCenter.defaultCenter removeObserver:observer]; observer = nil; }
+              UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Strata patch test" message:@"The original Strata successfully loaded the shared compatibility tweak. No settings, credentials, or guest files were changed." preferredStyle:UIAlertControllerStyleAlert];
+              [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+              [top presentViewController:alert animated:YES completion:nil];
+          }
+          __attribute__((constructor))
+          static void StartProbe(void) {
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  if (!IsOriginalLauncher()) return;
+                  observer = [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+                      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ TryShow(); });
+                  }];
+                  for (int i = 1; i <= 8; i++) {
+                      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i*NSEC_PER_SEC), dispatch_get_main_queue(), ^{ TryShow(); });
+                  }
+              });
+          }
+          EOF
+          xcrun --sdk iphoneos clang -target arm64-apple-ios17.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -fobjc-arc -dynamiclib output/StrataProbe.m -framework Foundation -framework UIKit -install_name @rpath/StrataProbe.dylib -o output/StrataProbe.dylib
+          file output/StrataProbe.dylib
+          xcrun lipo -verify_arch arm64 output/StrataProbe.dylib
+          otool -L output/StrataProbe.dylib
+          shasum -a 256 output/StrataProbe.dylib > output/SHA256.txt
+          printf '%s\n' 'Opt-in compatibility test only. Import via the existing Tweaks UI; enable self-tweaks in original Strata and restart. Use the normal supported signing method. Remove the probe and restart to roll back. No RPC or credential access.' > output/README.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strata-main-compatibility-probe
+          path: output/
+          if-no-files-found: error
