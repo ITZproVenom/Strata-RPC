@@ -78,8 +78,16 @@ jobs:
           }
           private actor StoreIcons {
               private var cache: [String:String] = [:]
+              // Exact original bundle IDs only; public upstream artwork, never local user files.
+              private let upstreamArtwork: [String:String] = [
+                  "com.music.bitchord": "https://raw.githubusercontent.com/maanya145/BitChord-iOS/390b05884987c018b2efffaef535a92d9f3d9999/.github/assets/icon.png"
+              ]
               func url(for id:String) async -> String? {
                   if let hit = cache[id] { return hit }
+                  if let publicIcon = upstreamArtwork[id.lowercased()] {
+                      cache[id] = publicIcon
+                      return publicIcon
+                  }
                   var c = URLComponents(string:"https://itunes.apple.com/lookup")!
                   c.queryItems = [URLQueryItem(name:"bundleId",value:id),URLQueryItem(name:"country",value:Locale.current.region?.identifier.lowercased() ?? "us")]
                   guard let url = c.url else { return nil }
@@ -424,7 +432,9 @@ jobs:
                       return
                   }
                   if guest==detected,let s=socket{
-                      if returning { replayOnReturn() }
+                      if returning {
+                          replayOnReturn()
+                      }
                       guard statusTask == nil else {return}
                       statusTask=Task{
                           defer { if socket===s {statusTask=nil} }
@@ -509,8 +519,8 @@ jobs:
                               }
                               Toggle("Show background activity",isOn:Binding(get:{host.keepBackgroundPresence},set:{host.setKeepBackgroundPresence($0)}))
                               Text("Shows the last active app or game with a Strata background label when minimized. Restores its normal activity when you return. iOS may suspend the gateway during longer background periods or after force-quitting.")
-                              Toggle("Show public App Store icons",isOn:Binding(get:{host.showIcons},set:{host.setIcons($0)}))
-                              Text("When enabled, Apple receives the guest bundle ID to look up its public icon. Private or modified local icons are not uploaded.")
+                              Toggle("Show public app icons",isOn:Binding(get:{host.showIcons},set:{host.setIcons($0)}))
+                              Text("When enabled, public artwork comes from the App Store or a verified upstream project. Apple may receive the guest bundle ID for App Store lookup. Private or modified local icons are not uploaded.")
                               Text("Strata is shown while browsing the launcher. Opening a guest switches presence to its app or game. Discord displays a Playing activity for both; the details distinguish them.")
                           }
                           Section("Privacy"){
